@@ -18,7 +18,10 @@ _SAL = b"consultas-tech-v1"
 # Contraseña guardada como hash (no en claro)
 _HASH = "9810cf9d84517c9e33514d1e494078eb1d3d7bf9517db4e7b5de834c4d135c48"
 
-MODELO = "gemini-2.5-flash"  # se puede cambiar con GEMINI_MODEL en Secrets
+# Modelo principal y reservas (si uno da 404 se prueba el siguiente).
+# Se puede forzar uno concreto con GEMINI_MODEL en Secrets.
+MODELO = "gemini-3.5-flash-lite"
+MODELOS_RESERVA = ["gemini-3.5-flash", "gemini-flash-latest", "gemini-flash-lite-latest"]
 
 INSTRUCCIONES = """Eres un asistente técnico especializado EXCLUSIVAMENTE en informática y tecnología:
 programación, bases de datos, redes, sistemas operativos, servidores, ciberseguridad,
@@ -72,12 +75,44 @@ if not st.session_state.get("autenticado"):
 # ==========================================
 # GEMINI
 # ==========================================
-def _api_key() -> str:
+NOMBRES_CLAVE = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+
+
+def _buscar_secreto(nombres):
+    """Busca el secreto en la raíz o dentro de cualquier sección de los Secrets."""
     try:
-        k = st.secrets.get("GEMINI_API_KEY", "")
+        raiz = dict(st.secrets)
     except Exception:
-        k = ""
-    return str(k or os.environ.get("GEMINI_API_KEY", "")).strip()
+        return ""
+    for n in nombres:
+        if raiz.get(n):
+            return str(raiz[n]).strip().strip('"').strip("'")
+    for v in raiz.values():
+        try:
+            sub = dict(v)
+        except Exception:
+            continue
+        for n in nombres:
+            if sub.get(n):
+                return str(sub[n]).strip().strip('"').strip("'")
+    return ""
+
+
+def _nombres_secretos():
+    try:
+        return list(dict(st.secrets).keys())
+    except Exception:
+        return []
+
+
+def _api_key() -> str:
+    k = _buscar_secreto(NOMBRES_CLAVE)
+    if k:
+        return k
+    for n in NOMBRES_CLAVE:
+        if os.environ.get(n, "").strip():
+            return os.environ[n].strip()
+    return ""
 
 
 def _modelo() -> str:
@@ -110,17 +145,28 @@ def construir_contenido(mensajes):
 
 
 def respuesta_en_stream(api_key: str, mensajes):
-    stream = cliente(api_key).models.generate_content_stream(
-        model=_modelo(),
-        contents=construir_contenido(mensajes),
-        config=types.GenerateContentConfig(
-            system_instruction=INSTRUCCIONES,
-            temperature=0.4,
-        ),
-    )
-    for chunk in stream:
-        if chunk.text:
-            yield chunk.text
+    candidatos = list(dict.fromkeys([_modelo(), MODELO] + MODELOS_RESERVA))
+    contenido = construir_contenido(mensajes)
+    config = types.GenerateContentConfig(system_instruction=INSTRUCCIONES, temperature=0.4)
+    ultimo_error = None
+    for modelo in candidatos:
+        emitido = False
+        try:
+            stream = cliente(api_key).models.generate_content_stream(
+                model=modelo, contents=contenido, config=config
+            )
+            for chunk in stream:
+                if chunk.text:
+                    emitido = True
+                    yield chunk.text
+            return
+        except Exception as e:
+            ultimo_error = e
+            texto_error = str(e)
+            modelo_no_valido = "404" in texto_error or "NOT_FOUND" in texto_error
+            if emitido or not modelo_no_valido:
+                raise
+    raise ultimo_error
 
 
 # ==========================================
@@ -143,8 +189,14 @@ with col_b:
 
 if not api_key:
     st.error(
-        "Falta la clave de Gemini. Añade `GEMINI_API_KEY` en `.streamlit/secrets.toml` "
-        "(o en Secrets de Streamlit Cloud) o como variable de entorno."
+        "Falta la clave de Gemini. Añade `GEMINI_API_KEY = \"tu_clave\"` en `.streamlit/secrets.toml` "
+        "(o en Settings → Secrets de Streamlit Cloud) o como variable de entorno."
+    )
+    vistos = _nombres_secretos()
+    st.info(
+        "Nombres de secretos que la app ve ahora mismo: "
+        + (", ".join(f"`{n}`" for n in vistos) if vistos else "ninguno")
+        + ". Si el tuyo no aparece o se llama distinto, corrígelo, guarda y pulsa «Reboot app»."
     )
     st.stop()
 
