@@ -1,6 +1,8 @@
 import hashlib
 import hmac
 import os
+import threading
+import time
 
 import streamlit as st
 from google import genai
@@ -21,7 +23,9 @@ _HASH = "9810cf9d84517c9e33514d1e494078eb1d3d7bf9517db4e7b5de834c4d135c48"
 # Modelo principal y reservas (si uno da 404 se prueba el siguiente).
 # Se puede forzar uno concreto con GEMINI_MODEL en Secrets.
 MODELO = "gemini-3.5-flash-lite"
-MODELOS_RESERVA = ["gemini-3.5-flash", "gemini-flash-latest", "gemini-flash-lite-latest"]
+# Solo modelos con capa gratuita y vigentes en la API de Gemini (dic. 2026). Se pasa al siguiente si el actual
+# está saturado (503), sin cuota (429) o no existe (404).
+MODELOS_RESERVA = ["gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
 
 INSTRUCCIONES = """Eres un asistente técnico especializado EXCLUSIVAMENTE en informática y tecnología:
 programación, bases de datos, redes, sistemas operativos, servidores, ciberseguridad,
@@ -144,8 +148,39 @@ def construir_contenido(mensajes):
     return contenido
 
 
+@st.cache_resource(show_spinner=False)
+def _pausas():
+    """Modelos descartados temporalmente: {modelo: instante hasta el que se saltan}."""
+    return {"lock": threading.Lock(), "hasta": {}}
+
+
+def _pausar(modelo: str, segundos: float):
+    p = _pausas()
+    with p["lock"]:
+        p["hasta"][modelo] = time.monotonic() + segundos
+
+
+def _clasificar_error(e):
+    """Devuelve los segundos de pausa si conviene cambiar de modelo, o None si el error es de otro tipo."""
+    t = str(e).lower()
+    codigo = getattr(e, "code", None)
+    if codigo == 429 or "429" in t or "resource_exhausted" in t or "quota" in t:
+        return 3600 if ("perday" in t or "per day" in t or "limit: 0" in t) else 60
+    if codigo in (500, 502, 503, 504) or any(
+        k in t for k in ("503", "unavailable", "overloaded", "high demand", "timed out", "timeout")
+    ):
+        return 60
+    if codigo == 404 or "404" in t or "not_found" in t:
+        return 86400
+    return None
+
+
 def respuesta_en_stream(api_key: str, mensajes):
-    candidatos = list(dict.fromkeys([_modelo(), MODELO] + MODELOS_RESERVA))
+    todos = list(dict.fromkeys([_modelo(), MODELO] + MODELOS_RESERVA))
+    ahora = time.monotonic()
+    p = _pausas()
+    with p["lock"]:
+        candidatos = [m for m in todos if p["hasta"].get(m, 0) <= ahora] or todos
     contenido = construir_contenido(mensajes)
     config = types.GenerateContentConfig(system_instruction=INSTRUCCIONES, temperature=0.4)
     ultimo_error = None
@@ -162,10 +197,10 @@ def respuesta_en_stream(api_key: str, mensajes):
             return
         except Exception as e:
             ultimo_error = e
-            texto_error = str(e)
-            modelo_no_valido = "404" in texto_error or "NOT_FOUND" in texto_error
-            if emitido or not modelo_no_valido:
-                raise
+            pausa = _clasificar_error(e)
+            if emitido or pausa is None:
+                raise  # ya se mostró texto, o el error no se arregla cambiando de modelo
+            _pausar(modelo, pausa)
     raise ultimo_error
 
 
