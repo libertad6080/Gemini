@@ -42,6 +42,11 @@ Reglas:
 - Si falta información para diagnosticar bien, indica qué datos necesitas.
 - No ayudes a crear malware ni a atacar sistemas ajenos."""
 
+# Reintentos ante errores temporales: pausa (s) antes de cada nueva vuelta por los modelos.
+ESPERAS = [2, 6]
+TIMEOUT_MS = 60_000  # corta una conexión colgada en lugar de esperar indefinidamente
+REINICIO = object()  # señal: descartar el texto parcial porque se va a generar de nuevo
+
 TIPOS_IMAGEN = ["png", "jpg", "jpeg", "webp"]
 MIME = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp"}
 
@@ -129,13 +134,18 @@ def _modelo() -> str:
 
 @st.cache_resource(show_spinner=False)
 def cliente(api_key: str):
-    return genai.Client(api_key=api_key)
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=TIMEOUT_MS))
 
 
 def construir_contenido(mensajes):
     """Convierte el historial de la sesión al formato de Gemini."""
     contenido = []
-    for m in mensajes:
+    for i, m in enumerate(mensajes):
+        # Los mensajes de error no se envían al modelo, ni las preguntas que se quedaron sin respuesta.
+        if m.get("error"):
+            continue
+        if i + 1 < len(mensajes) and mensajes[i + 1].get("error"):
+            continue
         partes = []
         for nombre, datos, mime in m.get("imagenes", []):
             partes.append(types.Part.from_bytes(data=datos, mime_type=mime))
@@ -167,8 +177,11 @@ def _clasificar_error(e):
     if codigo == 429 or "429" in t or "resource_exhausted" in t or "quota" in t:
         return 3600 if ("perday" in t or "per day" in t or "limit: 0" in t) else 60
     if codigo in (500, 502, 503, 504) or any(
-        k in t for k in ("503", "unavailable", "overloaded", "high demand", "timed out", "timeout")
-    ):
+        k in t for k in (
+            "503", "unavailable", "overloaded", "high demand", "timed out", "timeout",
+            "deadline", "disconnected", "connection", "incomplete chunked",
+        )
+    ) or isinstance(e, (ConnectionError, TimeoutError)):
         return 60
     if codigo == 404 or "404" in t or "not_found" in t:
         return 86400
@@ -176,31 +189,41 @@ def _clasificar_error(e):
 
 
 def respuesta_en_stream(api_key: str, mensajes):
+    """Genera fragmentos de texto. Si hay que empezar de nuevo, emite REINICIO."""
     todos = list(dict.fromkeys([_modelo(), MODELO] + MODELOS_RESERVA))
-    ahora = time.monotonic()
-    p = _pausas()
-    with p["lock"]:
-        candidatos = [m for m in todos if p["hasta"].get(m, 0) <= ahora] or todos
     contenido = construir_contenido(mensajes)
     config = types.GenerateContentConfig(system_instruction=INSTRUCCIONES, temperature=0.4)
+    p = _pausas()
     ultimo_error = None
-    for modelo in candidatos:
-        emitido = False
-        try:
-            stream = cliente(api_key).models.generate_content_stream(
-                model=modelo, contents=contenido, config=config
-            )
-            for chunk in stream:
-                if chunk.text:
-                    emitido = True
-                    yield chunk.text
-            return
-        except Exception as e:
-            ultimo_error = e
-            pausa = _clasificar_error(e)
-            if emitido or pausa is None:
-                raise  # ya se mostró texto, o el error no se arregla cambiando de modelo
-            _pausar(modelo, pausa)
+    for vuelta, espera in enumerate([0] + ESPERAS):
+        time.sleep(espera)
+        # 1ª vuelta: solo modelos sin pausa. Después se admiten también las pausas cortas
+        # (saturación), pero no las largas (modelo inexistente o cuota diaria agotada).
+        margen = 0 if vuelta == 0 else 60
+        ahora = time.monotonic()
+        with p["lock"]:
+            candidatos = [m for m in todos if p["hasta"].get(m, 0) - ahora <= margen]
+        for modelo in candidatos or (todos if vuelta == 0 else []):
+            emitido = False
+            try:
+                stream = cliente(api_key).models.generate_content_stream(
+                    model=modelo, contents=contenido, config=config
+                )
+                for chunk in stream:
+                    if chunk.text:
+                        emitido = True
+                        yield chunk.text
+                if not emitido:
+                    yield "No se ha recibido texto del modelo. Prueba a reformular la consulta."
+                return
+            except Exception as e:
+                ultimo_error = e
+                pausa = _clasificar_error(e)
+                if pausa is None:
+                    raise  # no se arregla reintentando (clave mala, petición no válida...)
+                _pausar(modelo, pausa)
+                if emitido:
+                    yield REINICIO
     raise ultimo_error
 
 
@@ -243,9 +266,22 @@ for m in st.session_state["mensajes"]:
     with st.chat_message(m["rol"]):
         for nombre, datos, mime in m.get("imagenes", []):
             st.image(datos, caption=nombre, width=320)
-        st.markdown(m["texto"])
+        if m.get("error"):
+            st.error(m["texto"])
+        else:
+            st.markdown(m["texto"])
+
+# Si la última consulta falló, permitir repetirla sin volver a escribirla ni adjuntar imágenes
+reintentar = False
+hueco_reintento = st.empty()
+if st.session_state["mensajes"] and st.session_state["mensajes"][-1].get("error"):
+    reintentar = hueco_reintento.button("🔄 Reintentar")
+    if reintentar:
+        hueco_reintento.empty()
+        st.session_state["mensajes"].pop()
 
 # Entrada: texto + imágenes
+responder = reintentar
 entrada = st.chat_input(
     "Escribe tu consulta técnica…",
     accept_file="multiple",
@@ -268,11 +304,30 @@ if entrada:
             for nombre, datos, mime in imagenes:
                 st.image(datos, caption=nombre, width=320)
             st.markdown(texto)
+        responder = True
 
-        with st.chat_message("assistant"):
-            try:
-                respuesta = st.write_stream(respuesta_en_stream(api_key, st.session_state["mensajes"]))
-            except Exception as e:
+if responder:
+    with st.chat_message("assistant"):
+        salida = st.empty()
+        respuesta, fallo = "", False
+        try:
+            with st.spinner("Consultando…"):
+                for trozo in respuesta_en_stream(api_key, st.session_state["mensajes"]):
+                    if trozo is REINICIO:
+                        respuesta = ""
+                        salida.info("La respuesta se ha cortado. Generándola de nuevo…")
+                    else:
+                        respuesta += trozo
+                        salida.markdown(respuesta)
+        except Exception as e:
+            fallo = True
+            if _clasificar_error(e) is None:
                 respuesta = f"⚠️ Error al consultar Gemini: {e}"
-                st.error(respuesta)
-        st.session_state["mensajes"].append({"rol": "assistant", "texto": respuesta, "imagenes": []})
+            else:
+                respuesta = "⚠️ Gemini está saturado o no responde. Espera un momento y pulsa «Reintentar»."
+            salida.error(respuesta)
+    st.session_state["mensajes"].append(
+        {"rol": "assistant", "texto": respuesta, "imagenes": [], "error": fallo}
+    )
+    if fallo:
+        st.rerun()  # muestra el botón de reintento
